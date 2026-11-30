@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import verdict_scoring
 from app.core.config import settings
 from app.core.llm.prompts import AnalysisPrompt
 from app.services.claim_matching import (
@@ -150,6 +151,27 @@ class SemanticCacheService:
                 AnalysisPrompt.SUBCLAIM_VERDICT_RULES,
                 AnalysisPrompt.SUBCLAIM_VERDICT_RULES_FR,
             ]
+        if settings.WEIGHTED_VERDICT:
+            prompts += [
+                AnalysisPrompt.WEIGHTED_VERDICT,
+                AnalysisPrompt.WEIGHTED_VERDICT_FR,
+                AnalysisPrompt.DECOMPOSE_CLAIM_ROLES,
+                f"scoring v{verdict_scoring.VERSION} max sources {settings.WEIGHTED_MAX_SOURCES}",
+            ]
+        if settings.TRUSTED_SOURCES_FIRST:
+            # Changes both the evidence (trusted sites first) and the verdict request
+            prompts += [
+                AnalysisPrompt.ORCHESTRATOR_RETRIEVAL,
+                AnalysisPrompt.ORCHESTRATOR_RETRIEVAL_FR,
+                AnalysisPrompt.SUBCLAIM_RETRIEVAL_NOTE,
+                AnalysisPrompt.SUBCLAIM_RETRIEVAL_NOTE_FR,
+                AnalysisPrompt.CREDIBILITY_RULE,
+                AnalysisPrompt.CREDIBILITY_RULE_FR,
+                f"trusted {sorted(settings.TRUSTED_SOURCE_DOMAINS)} min {settings.TRUSTED_MIN_SOURCES}",
+                f"official {sorted(settings.OFFICIAL_SOURCE_DOMAINS)} turns {settings.RETRIEVAL_MAX_TURNS}",
+            ]
+        if settings.SEARCH_RELEVANCE_MIN:
+            prompts.append(f"search relevance {settings.SEARCH_RELEVANCE_MIN}")  # changes the evidence kept
         payload = {
             "language": language,
             "default": default,
@@ -331,8 +353,15 @@ class SemanticCacheService:
             "language": language,
             "preferred_domains": sorted(preferred_domains or []),
             "search_provider": search_provider,
+            "search_relevance_min": settings.SEARCH_RELEVANCE_MIN,
             "embedding_model": settings.SEMCACHE_EMBEDDING_MODEL,
         }
+        if settings.TRUSTED_SOURCES_FIRST:
+            payload["trusted_sources"] = [
+                sorted(settings.TRUSTED_SOURCE_DOMAINS),
+                settings.TRUSTED_MIN_SOURCES,
+                sorted(settings.OFFICIAL_SOURCE_DOMAINS),
+            ]
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     async def embed_many(self, texts: List[str]) -> List[List[float]]:

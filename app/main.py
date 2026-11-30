@@ -14,7 +14,9 @@ from app.api.router import router
 from app.core.auth.auth0_middleware import Auth0Middleware
 from app.core.config import settings
 from app.core.llm import prompt_overrides
+from app.core.log_context import CheckFilter
 from app.core.scoring import load_distribution
+from app.services import search_relevance
 from app.services.claim_matching import ClaimVerifier
 
 formatter = logging.Formatter(fmt="%(asctime)s | %(levelname)s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -25,10 +27,13 @@ BASE_DIR = Path(__file__).resolve().parent
 DISTRIBUTION_FILE = str(BASE_DIR / "distribution_1497.csv")
 
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=settings.LOG_LEVEL.upper(),
+    format="%(asctime)s | %(levelname)s | %(check)s | %(name)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# Every line names its check ("claim 1a2b3c4d"), so concurrent sessions can be followed with grep
+for handler in logging.getLogger().handlers:
+    handler.addFilter(CheckFilter())
 
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logging.getLogger("uvicorn.error").setLevel(logging.ERROR)
@@ -57,6 +62,8 @@ async def lifespan(app: FastAPI):
     ):
         # Only the subclaim cache uses NLI. Load it in the background so startup and health checks aren't delayed
         app.state.verifier_warm_up = asyncio.create_task(ClaimVerifier().warm_up())
+    if settings.SEARCH_RELEVANCE_MIN:
+        app.state.relevance_warm_up = asyncio.create_task(search_relevance.warm_up())
     yield
     logging.info("API Shutting down")
 

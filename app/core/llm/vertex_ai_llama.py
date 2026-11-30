@@ -80,6 +80,8 @@ class VertexAILlamaProvider(LLMProvider):
                 base_url=base_url,
                 api_key=self.credentials.token,
                 default_headers={"Authorization": f"Bearer {self.credentials.token}"},
+                timeout=settings.LLM_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
             )
 
             self.model_id = model_id or settings.LLAMA_MODEL_NAME
@@ -149,7 +151,7 @@ class VertexAILlamaProvider(LLMProvider):
             )
 
         except Exception as e:
-            logger.error(f"Error generating response: {str(e)}", exc_info=True)
+            logger.error(f"Error generating response from {self.model_id}: {type(e).__name__} {e}", exc_info=True)
             if hasattr(e, "response"):
                 logger.error(f"Response status: {e.response.status_code}")
                 logger.error(f"Response text: {e.response.text}")

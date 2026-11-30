@@ -30,6 +30,7 @@ class Analysis:
     log_probs: Optional[LogProbsData] = None
     searches: Optional[List["Search"]] = None
     feedback: Optional[List["Feedback"]] = None
+    score_details: Optional[dict] = None
 
     @classmethod
     def from_model(cls, model: "AnalysisModel") -> "Analysis":
@@ -53,6 +54,7 @@ class Analysis:
             created_at=model.created_at,
             updated_at=model.updated_at,
             log_probs=log_probs_obj,
+            score_details=model.score_details,
             searches=[Search.from_model(s) for s in model.searches] if model.searches else None,
             feedback=[Feedback.from_model(f) for f in model.feedbacks] if model.feedbacks else None,
         )
@@ -78,6 +80,7 @@ class Analysis:
             created_at=model.created_at,
             updated_at=model.updated_at,
             log_probs=log_probs_obj,
+            score_details=model.score_details,
             # empty initalization (they are empty at creation)
             searches=None,
             feedback=None,
@@ -98,4 +101,5 @@ class Analysis:
             analysis_text=self.analysis_text,
             status=AnalysisStatus(self.status),
             log_probs=log_probs_bytes,
+            score_details=self.score_details,
         )

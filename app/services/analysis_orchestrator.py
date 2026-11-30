@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional
 from uuid import UUID, uuid4
 
+from app.core import log_context, verdict_scoring
 from app.core.config import settings
 from app.core.exceptions import NotAuthorizedException, NotFoundException, ValidationError
 from app.core.llm.interfaces import LLMProvider
@@ -57,18 +58,7 @@ from app.services.semantic_cache_service import (
 )
 
 logger = logging.getLogger(__name__)
-
-console_handler = logging.StreamHandler()
-console_handler.setLevel(logging.DEBUG)
-
-warning_handler = logging.FileHandler("exta_info.log")
-warning_handler.setLevel(logging.WARNING)
-formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(name)s | %(message)s")
-warning_handler.setFormatter(formatter)
-
-logger.addHandler(console_handler)
-logger.addHandler(warning_handler)
-logger.propagate = False
+# Lines go to the root handler (app/main.py), which adds the time, level and check id
 
 MAX_NUM_TURNS: int = 10
 MAX_SEARCH_RESULTS: int = 10
@@ -235,10 +225,10 @@ class AnalysisOrchestrator:
                 # Evidence tier: skip the search loop and give the verdict step the cached sources
                 messages = self._cached_evidence_messages(query, language, all_sources)
 
-            subclaims, subclaim_entries = None, []
+            subclaims, roles, subclaim_entries = None, None, []
             if settings.CLAIM_DECOMPOSITION_ENABLED and not cache_hit:
                 # Atomic subclaims, each with its own (possibly cached) search; the planner can still search more
-                subclaims, messages, all_sources, subclaim_entries = await self._subclaim_evidence(
+                subclaims, roles, messages, all_sources, subclaim_entries = await self._subclaim_evidence(
                     claim_text, query, language, current_analysis.id, preferred_domains, cache_policy, timings
                 )
 
@@ -250,9 +240,15 @@ class AnalysisOrchestrator:
             if not (len(messages) == 1 and messages[0].content == query):
                 planned_turn = None
 
+            # Subclaims already had their trusted-first search, so the planner's searches go to the wider web.
+            # A user's own choice of domains wins.
+            trusted_first = settings.TRUSTED_SOURCES_FIRST and not subclaims and not preferred_domains
             stage = time.perf_counter()
             timings["llm_turns"] = timings["searches"] = 0
-            for turns in range(0 if cache_hit else MAX_NUM_TURNS):
+            # The retrieval-only planner (TRUSTED_SOURCES_FIRST) gets fewer turns, and stops at any message without a search
+            retrieval = settings.TRUSTED_SOURCES_FIRST
+            max_turns = settings.RETRIEVAL_MAX_TURNS if retrieval else MAX_NUM_TURNS
+            for turns in range(0 if cache_hit else max_turns):
 
                 await self._analysis_repo._session.rollback()
 
@@ -276,6 +272,9 @@ class AnalysisOrchestrator:
                 # up to the search request. (Discard anything after the query.)
 
                 search_request_match = self._extract_search_query_or_none(main_agent_message, language)
+                planned = " (planned at clarify)" if turns == 0 and timings.get("planned_turn") else ""
+                decision = f"search {search_request_match.matched_content!r}" if search_request_match else "no search"
+                logger.info(f"Planner turn {turns + 1}{planned}: {decision}")
                 if search_request_match is not None:
                     search_start = time.perf_counter()
                     initial_search = Search(
@@ -290,12 +289,19 @@ class AnalysisOrchestrator:
 
                     await self._search_repo._session.commit()
 
-                    sources = await self._web_search.search_and_create_sources(
-                        claim_text=search_request_match.matched_content,
-                        search_id=current_search.id,
-                        language=language,
-                        preferred_domains=preferred_domains,
-                    )
+                    # Trusted sites first only for the first search: asking for another means they weren't enough
+                    if trusted_first and timings["searches"] == 0:
+                        items = await self._web_search.fetch_trusted_first(
+                            search_request_match.matched_content, language
+                        )
+                        sources = await self._web_search.create_sources(items, current_search.id)
+                    else:
+                        sources = await self._web_search.search_and_create_sources(
+                            claim_text=search_request_match.matched_content,
+                            search_id=current_search.id,
+                            language=language,
+                            preferred_domains=preferred_domains,
+                        )
 
                     all_sources += sources
                     timings["searches"] += 1
@@ -328,7 +334,8 @@ class AnalysisOrchestrator:
                     messages += [LLMMessage(role="assistant", content=main_agent_message)]
 
                 if (
-                    main_agent_message.strip().lower().endswith("ready")
+                    retrieval
+                    or main_agent_message.strip().lower().endswith("ready")
                     or main_agent_message.strip().lower().endswith("prêt")
                     or main_agent_message.strip().lower().endswith("prête")
                 ):
@@ -375,20 +382,40 @@ class AnalysisOrchestrator:
 
             if language == "english":
                 prompt = AnalysisPrompt.GET_VERACITY_EX if not default else AnalysisPrompt.GET_VERACITY
-                messages += [LLMMessage(role="user", content=prompt + self._subclaim_rules(subclaims, language))]
+                messages += [
+                    LLMMessage(
+                        role="user",
+                        content=prompt + self._credibility_rule(language) + self._subclaim_rules(subclaims, language),
+                    )
+                ]
             elif language == "french":
                 messages += [
                     LLMMessage(
-                        role="user", content=AnalysisPrompt.GET_VERACITY_FR + self._subclaim_rules(subclaims, language)
+                        role="user",
+                        content=AnalysisPrompt.GET_VERACITY_FR
+                        + self._credibility_rule(language)
+                        + self._subclaim_rules(subclaims, language),
                     )
                 ]
+
+            # The experiment endpoints (default=False) keep their own verdict prompt
+            weighted = settings.WEIGHTED_VERDICT and default
+            if weighted:
+                parts = subclaims or [claim_text]
+                # Roles come from the decomposer; a claim checked whole is one main point
+                part_roles = roles if subclaims and roles else ["main"] * len(parts)
+                # A capped list (long ones made the JSON reply long and often broken), with every search represented
+                ranked_sources = verdict_scoring.pick_sources(
+                    self._web_search._filter_allowed_sources(all_sources), settings.WEIGHTED_MAX_SOURCES
+                )
+                messages = self._weighted_verdict_messages(claim_text, parts, part_roles, ranked_sources, language)
 
             analysis_text = []
             log_probs = []
 
             await self._analysis_repo._session.rollback()
 
-            verdict_temperature = settings.SEMCACHE_VERDICT_TEMPERATURE if cache_hit else 0.7
+            verdict_temperature = settings.SEMCACHE_VERDICT_TEMPERATURE if cache_hit or weighted else 0.7
             stage = time.perf_counter()
             async for chunk in self._llm.generate_stream(messages, temperature=verdict_temperature):
                 timings.setdefault("verdict_ttft", _elapsed_ms(stage))
@@ -433,7 +460,25 @@ class AnalysisOrchestrator:
                         # analysis_content = str(response_data.get("analysis", "No analysis provided"))
 
                         # veracity_score = max(0, min(100, veracity_score))
-                        veracity_score, analysis_content = parse_analysis_response(full_text)
+                        if weighted:
+                            judgement = await self._weighted_judgement(full_text, messages, part_roles, ranked_sources)
+                            details = verdict_scoring.build_details(parts, judgement, ranked_sources)
+                            veracity_score, analysis_content = details["final_score"], judgement["analysis"]
+                            logger.info(
+                                "Weighted verdict %s from %d sources (limit %s): %s",
+                                veracity_score,
+                                len(ranked_sources),
+                                details["limit"],
+                                "; ".join(
+                                    f"[{p['role']}] {p['label']} {p['score']} (S={p['support_weight']} "
+                                    f"C={p['contradict_weight']}) {p['text'][:80]}"
+                                    for p in details["subclaims"]
+                                ),
+                            )
+                            current_analysis.score_details = details
+                        else:
+                            veracity_score, analysis_content = parse_analysis_response(full_text)
+                            logger.info(f"Verdict {veracity_score} from {len(all_sources)} sources")
 
                         current_analysis.veracity_score = float(veracity_score) / 100
                         # current_analysis.analysis_text = analysis_content
@@ -485,6 +530,7 @@ class AnalysisOrchestrator:
                                 "source_credibility": source_credibility,
                                 **SemanticCacheService.hit_metadata(cache_hit),
                                 **({"subclaims": subclaims} if subclaims else {}),
+                                **({"score_details": current_analysis.score_details} if weighted else {}),
                                 "timings_ms": timings,
                             },
                         }
@@ -899,17 +945,25 @@ class AnalysisOrchestrator:
         preferred_domains: Optional[List[str]],
         cache_policy: Optional[CachePolicy],
         timings: Dict[str, int],
-    ) -> tuple[List[str], List[LLMMessage], List[SourceModel], List[tuple]]:
+    ) -> tuple[List[str], Optional[List[str]], List[LLMMessage], List[SourceModel], List[tuple]]:
         """Decompose the claim, then reuse each subclaim's cached search or run a new one.
 
-        Returns the subclaims, the first planner message seeded with each subclaim's evidence, all sources, and
+        Returns the subclaims, their roles (with WEIGHTED_VERDICT, else None), the first planner message seeded with each subclaim's evidence, all sources, and
         (subclaim, embedding, search_id, sources) for the fresh searches that should be cached after the verdict.
         """
         await self._analysis_repo._session.rollback()
         stage = time.perf_counter()
-        subclaims = await claim_decomposition.decompose(claim_text)
+        if settings.WEIGHTED_VERDICT:
+            subclaims, roles = await claim_decomposition.decompose_with_roles(claim_text)
+        else:
+            subclaims, roles = await claim_decomposition.decompose(claim_text), None
         timings["decompose"] = _elapsed_ms(stage)
         timings["n_subclaims"] = len(subclaims)
+        logger.info(
+            "Decomposed into %d parts: %s",
+            len(subclaims),
+            "; ".join(f"[{roles[i] if roles else 'part'}] {text}" for i, text in enumerate(subclaims)),
+        )
 
         hits: List[Optional[SubclaimHit]] = [None] * len(subclaims)
         embeddings = None
@@ -933,8 +987,16 @@ class AnalysisOrchestrator:
         # The provider calls for every miss run at once; saving their sources shares the DB session, so it doesn't
         misses = [i for i, hit in enumerate(hits) if not hit]
         stage = time.perf_counter()
+        trusted_first = settings.TRUSTED_SOURCES_FIRST and not preferred_domains
         fetched = await asyncio.gather(
-            *(self._web_search.fetch_results(subclaims[i], language, preferred_domains) for i in misses),
+            *(
+                (
+                    self._web_search.fetch_trusted_first(subclaims[i], language)
+                    if trusted_first
+                    else self._web_search.fetch_results(subclaims[i], language, preferred_domains)
+                )
+                for i in misses
+            ),
             return_exceptions=True,
         )
         results = {i: [] if isinstance(items, BaseException) else items for i, items in zip(misses, fetched)}
@@ -973,14 +1035,23 @@ class AnalysisOrchestrator:
                 f"{label} {i + 1}: {flatten_untrusted(subclaim)}\n{result_label}: {self._evidence_prompt(sources, language)}"
             )
 
-        note = (
-            AnalysisPrompt.SUBCLAIM_EVIDENCE_NOTE if language == "english" else AnalysisPrompt.SUBCLAIM_EVIDENCE_NOTE_FR
-        )
+        english = language == "english"
+        if settings.TRUSTED_SOURCES_FIRST:  # the planner only gathers evidence
+            note = AnalysisPrompt.SUBCLAIM_RETRIEVAL_NOTE if english else AnalysisPrompt.SUBCLAIM_RETRIEVAL_NOTE_FR
+        else:
+            note = AnalysisPrompt.SUBCLAIM_EVIDENCE_NOTE if english else AnalysisPrompt.SUBCLAIM_EVIDENCE_NOTE_FR
         messages = [LLMMessage(role="user", content=f"{query}\n\n{note}\n\n" + "\n\n".join(blocks))]
-        return subclaims, messages, all_sources, entries
+        return subclaims, roles, messages, all_sources, entries
 
     def _subclaim_params_hash(self, language: str, preferred_domains: Optional[List[str]]) -> str:
         return SemanticCacheService.subclaim_params_hash(language, preferred_domains, type(self._web_search).__name__)
+
+    @staticmethod
+    def _credibility_rule(language: str) -> str:
+        if not settings.TRUSTED_SOURCES_FIRST:
+            return ""
+        rule = AnalysisPrompt.CREDIBILITY_RULE if language == "english" else AnalysisPrompt.CREDIBILITY_RULE_FR
+        return "\n" + rule
 
     @staticmethod
     def _subclaim_rules(subclaims: Optional[List[str]], language: str) -> str:
@@ -992,6 +1063,44 @@ class AnalysisOrchestrator:
             AnalysisPrompt.SUBCLAIM_VERDICT_RULES if language == "english" else AnalysisPrompt.SUBCLAIM_VERDICT_RULES_FR
         )
         return "\n" + rules.format(subclaims=listed)
+
+    def _weighted_verdict_messages(
+        self, claim_text: str, parts: List[str], roles: List[str], sources: List[SourceModel], language: str
+    ) -> List[LLMMessage]:
+        """The verdict request, with every source numbered once: numbers restart in each of the planner's searches."""
+        prompt = AnalysisPrompt.WEIGHTED_VERDICT if language == "english" else AnalysisPrompt.WEIGHTED_VERDICT_FR
+        listed = "\n".join(
+            f"{i}. ({role}) {flatten_untrusted(part)}" for i, (part, role) in enumerate(zip(parts, roles), 1)
+        )
+        content = prompt.format(
+            date=datetime.now().date().isoformat(),
+            n_parts=len(parts),
+            credibility_rule=(
+                AnalysisPrompt.CREDIBILITY_RULE if language == "english" else AnalysisPrompt.CREDIBILITY_RULE_FR
+            ),
+            claim=wrap_untrusted(f"{flatten_untrusted(claim_text)}\n\n{listed}"),
+            sources=self._evidence_prompt(sources, language),
+        )
+        return [LLMMessage(role="user", content=content)]
+
+    async def _weighted_judgement(
+        self, raw: str, messages: List[LLMMessage], roles: List[str], sources: List[SourceModel]
+    ) -> Dict[str, Any]:
+        """The parsed judgement, asking up to twice more when the streamed one is unusable."""
+        n_parts, n_sources = len(roles), len(sources)
+        weights = [verdict_scoring.tier_of(source)[1] for source in sources]
+        for _ in range(2):
+            logger.debug(f"Weighted verdict reply: {raw!r}")
+            try:
+                return verdict_scoring.parse_judgement(raw, n_parts, n_sources, weights, roles)
+            except ValueError as e:
+                logger.warning(f"Weighted verdict unusable, retrying: {e}")
+            response = await self._llm.generate_response(
+                messages, temperature=settings.SEMCACHE_VERDICT_TEMPERATURE, json_mode=True
+            )
+            raw = response.text
+        logger.debug(f"Weighted verdict reply: {raw!r}")
+        return verdict_scoring.parse_judgement(raw, n_parts, n_sources, weights, roles, lenient=True)
 
     async def _subclaim_store(
         self, entries: List[tuple], language: str, preferred_domains: Optional[List[str]]
@@ -1038,6 +1147,9 @@ class AnalysisOrchestrator:
 
         current_analysis.veracity_score = cache_hit.veracity_score
         current_analysis.analysis_text = cache_hit.analysis_text
+        if settings.WEIGHTED_VERDICT:
+            cached = await self._analysis_repo.get(cache_hit.source_analysis_id)
+            current_analysis.score_details = cached.score_details if cached else None
         current_analysis.status = AnalysisStatus.completed.value
         current_analysis.updated_at = datetime.now(UTC)
         updated_analysis = await self._analysis_repo.update_stream_safe(current_analysis)
@@ -1068,13 +1180,15 @@ class AnalysisOrchestrator:
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Stream the analysis process for a claim and initialize conversation."""
         try:
-            logger.info(f"Starting analysis for claim {claim.id}")
-
             # claim = await self._claim_repo.get(claim.id)
             if not claim:
                 raise ValueError("Claim not found")
 
-            logger.debug(f"Retrieved claim: {claim.claim_text}")
+            log_context.set_check(f"claim {log_context.short_id(claim.id)}")
+            logger.info(
+                f"Starting analysis for claim {claim.id} ({claim.language}, user {log_context.short_id(user_id)}): "
+                f"{claim.claim_text[:300]!r}"
+            )
             self._analysis_state.current_claim = claim
 
             await self._claim_repo.update_status(claim.id, ClaimStatus.analyzing)
@@ -1134,6 +1248,7 @@ class AnalysisOrchestrator:
         if not claim:
             raise ValueError(f"Claim {claim_id} not found")
 
+        log_context.set_check(f"claim {log_context.short_id(claim_id)}")
         self._analysis_state.current_claim = claim
         await self._claim_repo.update_status(claim_id, ClaimStatus.analyzing)
 
@@ -1186,6 +1301,8 @@ class AnalysisOrchestrator:
         Each follow-up is routed first: answer from the gathered sources, run one extra search, or propose
         re-checking a revised claim (emitted as `recheck_proposed`; the client submits it via POST /claims/).
         """
+        log_context.set_check(f"claim {log_context.short_id(claim_id)}")
+        logger.info(f"Follow-up message: {message_content[:300]!r}")
         started = time.perf_counter()
         # Per-stage durations, sent with message_complete
         timings: Dict[str, int] = {}
@@ -1422,11 +1539,14 @@ class AnalysisOrchestrator:
         return (await screen_text(self._llm, text)).harmful
 
     def _query_initial(self, statement: str, language: str):
-
+        # With trusted sources first, the planner only gathers evidence (docs/verdict-scoring.md)
+        retrieval = settings.TRUSTED_SOURCES_FIRST
         if language == "english":
-            return AnalysisPrompt.ORCHESTRATOR_PROMPT.format(statement=statement, date=datetime.now().isoformat())
+            prompt = AnalysisPrompt.ORCHESTRATOR_RETRIEVAL if retrieval else AnalysisPrompt.ORCHESTRATOR_PROMPT
+            return prompt.format(statement=statement, date=datetime.now().isoformat())
         elif language == "french":
-            return AnalysisPrompt.ORCHESTRATOR_PROMPT_FR.format(statement=statement, date=datetime.now().isoformat())
+            prompt = AnalysisPrompt.ORCHESTRATOR_RETRIEVAL_FR if retrieval else AnalysisPrompt.ORCHESTRATOR_PROMPT_FR
+            return prompt.format(statement=statement, date=datetime.now().isoformat())
         else:
             raise ValidationError("Claim Language is invalid")
 

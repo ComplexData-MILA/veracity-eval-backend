@@ -96,6 +96,7 @@ class AnalysisRepository(BaseRepository[AnalysisModel, Analysis]):
                     status=model.status.value,
                     created_at=model.created_at,
                     updated_at=model.updated_at,
+                    score_details=model.score_details,
                     searches=(
                         [Search.from_model(s) for s in model.searches] if include_searches and model.searches else None
                     ),
@@ -169,6 +170,7 @@ class AnalysisRepository(BaseRepository[AnalysisModel, Analysis]):
                 status=model.status.value,
                 created_at=model.created_at,
                 updated_at=model.updated_at,
+                score_details=model.score_details,
                 searches=[Search.from_model(s) for s in model.searches]
                 if include_searches and model.searches
                 else None,

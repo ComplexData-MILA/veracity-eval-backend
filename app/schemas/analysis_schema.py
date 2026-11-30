@@ -23,6 +23,7 @@ class AnalysisRead(BaseModel):
     analysis_text: str
     created_at: datetime
     log_probs: Optional[LogProbsData]
+    score_details: Optional[dict] = Field(None, description="How the score was reached; null if not recorded.")
 
     model_config = ConfigDict(from_attributes=True)
 

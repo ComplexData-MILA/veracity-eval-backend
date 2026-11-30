@@ -19,6 +19,7 @@ from sqlalchemy import (
     DOUBLE_PRECISION,
     LargeBinary,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.database.base import Base
@@ -144,6 +145,8 @@ class AnalysisModel(Base):
     )
 
     log_probs: Mapped[bytes] = mapped_column(LargeBinary, nullable=True)
+    # How the score was reached, for WEIGHTED_VERDICT checks (app/core/verdict_scoring.py)
+    score_details: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True), nullable=True)
 
     claim: Mapped["ClaimModel"] = relationship(back_populates="analyses", doc="Related claim", lazy="selectin")
     searches: Mapped[List["SearchModel"]] = relationship(back_populates="analysis", cascade="all, delete-orphan")

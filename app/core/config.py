@@ -1,7 +1,7 @@
 import logging
 import os
 from functools import lru_cache
-from typing import Optional
+from typing import List, Optional
 
 from pydantic_settings import BaseSettings  # type: ignore
 
@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     LLM_RATE_LIMIT_PER_MINUTE: int = 30
     LLM_RATE_LIMIT_PER_DAY: int = 500
     LLM_MAX_OUTPUT_TOKENS: int = 4096
+    # Per-attempt limit on a Vertex model call, and retries after a timeout or server error. Without them the client
+    # waits 600 s and retries twice, so a check hung for up to half an hour while Vertex was failing.
+    LLM_TIMEOUT_SECONDS: float = 60
+    # INFO has one line per decision in a check (query, results kept, verdict per part); DEBUG adds every source and
+    # the raw verdict reply
+    LOG_LEVEL: str = "INFO"
+    LLM_MAX_RETRIES: int = 1
     # Comma-separated Auth0 ids allowed to edit domain credibility; empty means nobody
     ADMIN_AUTH0_IDS: str = ""
     SEMCACHE_EMBEDDING_MODEL: str = "text-multilingual-embedding-002"
@@ -90,7 +97,7 @@ class Settings(BaseSettings):
     SEMCACHE_REPLAY_DELAY_MS: int = 15
 
     # Atomic claim decomposition before the search loop (CAAFC, arXiv 2605.12436), on a small MaaS model
-    CLAIM_DECOMPOSITION_ENABLED: bool = False
+    CLAIM_DECOMPOSITION_ENABLED: bool = True
     # gpt-oss-20b is not offered as MaaS; Gemma 4 matched gpt-oss-120b on WiCE and is faster (docs/claim-decomposition.md)
     DECOMPOSE_MODEL_NAME: str = "google/gemma-4-26b-a4b-it-maas"
     # Gemma 4 on Vertex MaaS is served only through the global endpoint
@@ -98,6 +105,56 @@ class Settings(BaseSettings):
     # Both MaaS decomposers occasionally stall for 30-60 s; past this, the claim is checked whole
     DECOMPOSE_TIMEOUT_S: float = 3.0
     DECOMPOSE_MAX_SUBCLAIMS: int = 5
+    # Score the verdict in code from the sources behind each part of the claim (docs/verdict-scoring.md)
+    WEIGHTED_VERDICT: bool = True
+    # The weighted verdict judges at most this many sources, the most trusted first (all are still saved and listed)
+    WEIGHTED_MAX_SOURCES: int = 20
+    # Search these sites first and the wider web only if their results come from fewer than TRUSTED_MIN_SOURCES
+    # different sites; the verdict is told to weigh sources by credibility (docs/verdict-scoring.md). A site matches
+    # its subdomains, and "gc.ca" covers every federal department. Keep it short: it goes into the search query.
+    TRUSTED_SOURCES_FIRST: bool = True
+    TRUSTED_SOURCE_DOMAINS: List[str] = [
+        # Canada: federal (bilingual), Parliament, and the largest provinces, Québec in French
+        "canada.ca",
+        "gc.ca",
+        "parl.ca",
+        "quebec.ca",
+        "gouv.qc.ca",
+        "ontario.ca",
+        "gov.bc.ca",
+        "alberta.ca",
+        # International
+        "who.int",
+        "un.org",
+        "oecd.org",
+        # News rated High in domain_pc1.csv: Canadian in English and French, and one international agency
+        "cbc.ca",
+        "ledevoir.com",
+        "reuters.com",
+    ]
+    TRUSTED_MIN_SOURCES: int = 5
+    # Search results less similar than this to the query (embedding cosine) are dropped, so pages that aren't about
+    # the claim never become evidence or count as trusted coverage; 0 turns the check off (docs/verdict-scoring.md)
+    SEARCH_RELEVANCE_MIN: float = 0.70
+    # With TRUSTED_SOURCES_FIRST, the planner only gathers evidence: at most this many turns (1 + extra searches)
+    RETRIEVAL_MAX_TURNS: int = 4
+    # The government and intergovernmental sites in that list: with TRUSTED_SOURCES_FIRST they are rated 1.0 and form
+    # the Official tier (weight 4), including sites under "gc.ca" that have no row in the domains table
+    OFFICIAL_SOURCE_DOMAINS: List[str] = [
+        # Canada: federal (bilingual), Parliament, and the largest provinces, Québec in French
+        "canada.ca",
+        "gc.ca",
+        "parl.ca",
+        "quebec.ca",
+        "gouv.qc.ca",
+        "ontario.ca",
+        "gov.bc.ca",
+        "alberta.ca",
+        # International
+        "who.int",
+        "un.org",
+        "oecd.org",
+    ]
     # Reuse a cached subclaim's search results for a different claim; needs decomposition and the semantic cache on
     SUBCLAIM_CACHE_ENABLED: bool = True
     SUBCLAIM_CACHE_MAX_ENTRIES: int = 200_000
@@ -180,6 +237,7 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
+        extra = "ignore"
         case_sensitive = False
 
 

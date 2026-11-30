@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.core.text_safety import flatten_untrusted
+from app.core.verdict_scoring import OFFICIAL_CREDIBILITY, is_official
 from app.core.exceptions import ValidationError
 from app.core.utils.domain_preferences import build_domain_query, matches_preferred_domain
 from app.core.utils.url import normalize_domain_name
@@ -16,6 +17,7 @@ from app.models.database.models import SourceModel
 from app.repositories.implementations.source_repository import SourceRepository
 from app.services.domain_service import DomainService
 from app.services.interfaces.web_search_service import WebSearchServiceInterface
+from app.services.search_relevance import relevant_results
 
 logger = logging.getLogger(__name__)
 # hard filter
@@ -31,6 +33,7 @@ BLOCKED_SOURCE_DOMAINS = {
     "x.com",
     "twitter.com",
     "threads.net",
+    "threads.com",
 }
 
 
@@ -76,20 +79,29 @@ class SerperWebSearchService(WebSearchServiceInterface):
         items = await self.fetch_results(claim_text, language, preferred_domains)
         return await self.create_sources(items, search_id, preferred_domains)
 
+    @staticmethod
+    def _is_google_redirect(link: str) -> bool:
+        return normalize_domain_name(link) == "google.com" and "/goto" in link
+
     async def fetch_results(
         self, claim_text: str, language: str = "english", preferred_domains: list[str] | None = None
     ) -> List[dict]:
         """The provider call only. It doesn't touch the DB, so several can run at once."""
         try:
-            logger.warning("SERPER SOURCE FILTER CODE IS RUNNING")
+            # The planner sometimes quotes its whole query, an exact-phrase search that usually finds nothing
+            claim_text = " ".join(claim_text.replace('"', " ").split())
             payload = {
                 "q": build_domain_query(
                     claim_text,
                     preferred_domains,
                 ),
-                "location": "Canada",
-                "gl": "ca",
             }
+            if not preferred_domains:
+                # Blocked sites are left out of the search itself: on news, social posts can fill most of the 10
+                # results and are then dropped, leaving almost no evidence
+                payload["q"] += " " + " ".join(f"-site:{domain}" for domain in sorted(BLOCKED_SOURCE_DOMAINS))
+            # No Canadian targeting (location/gl): with any search operator it makes Google return mostly
+            # google.com/goto redirects instead of pages (and about 1 s more); untargeted searches also found more news
             if language == "french":
                 payload["hl"] = "fr"
 
@@ -104,12 +116,22 @@ class SerperWebSearchService(WebSearchServiceInterface):
                         return []
 
                     data = await response.json()
+            # google.com/goto redirects instead of the pages' URLs can't be rated or filtered, so they're dropped
+            items = [item for item in data.get("organic", [])[:10] if not self._is_google_redirect(item.get("link", ""))]
+            found = len(items)
+            items = await relevant_results(claim_text, items)
+            # The page's date, when Google has one, so the verdict can tell recent figures from old ones
+            for item in items:
+                if item.get("date") and item.get("snippet"):
+                    item["snippet"] = f"({item['date']}) {item['snippet']}"
             provider_ms = round((time.perf_counter() - started) * 1000)
-            if "organic" not in data:
-                logger.warning("No search results found")
+            scope = f"{len(preferred_domains)} sites" if preferred_domains else "wider web"
+            logger.info(
+                f"Web search {claim_text[:120]!r} ({scope}): {found} results, {len(items)} relevant, "
+                f"provider_ms={provider_ms}"
+            )
+            if not items:
                 return []
-            items = data["organic"][:10]
-            logger.info(f"Web search timings: provider=serper provider_ms={provider_ms} results={len(items)}")
             return items
 
         except Exception as e:
@@ -133,7 +155,7 @@ class SerperWebSearchService(WebSearchServiceInterface):
                     domain_name = normalize_domain_name(item["link"])
                     # Blocked platforms are always excluded regardless of credibility score.
                     if self._is_blocked_domain(domain_name):
-                        logger.info(f"Skipping blocked source domain: {domain_name}")
+                        logger.debug(f"Skipping blocked source domain: {domain_name}")
                         continue
 
                     domain, is_new = await self.domain_service.get_or_create_domain(domain_name)
@@ -141,13 +163,14 @@ class SerperWebSearchService(WebSearchServiceInterface):
                     if is_new:
                         logger.info(f"Created new domain record for: {domain_name}")
                     if not self._has_acceptable_credibility(domain.credibility_score):
-                        logger.info(
+                        logger.debug(
                             f"Skipping source with zero credibility: " f"{domain_name} ({domain.credibility_score})"
                         )
                         continue
-                    logger.info(f"Allowing source: {domain_name} " f"(credibility={domain.credibility_score})")
+                    logger.debug(f"Allowing source: {domain_name} " f"(credibility={domain.credibility_score})")
 
-                    source = await self._create_new_source(item, search_id, domain.id, domain.credibility_score)
+                    credibility = OFFICIAL_CREDIBILITY if is_official(item["link"]) else domain.credibility_score
+                    source = await self._create_new_source(item, search_id, domain.id, credibility)
                     if source:
                         sources.append(source)
                         logger.debug(f"Created new source for URL: {item['link']}")

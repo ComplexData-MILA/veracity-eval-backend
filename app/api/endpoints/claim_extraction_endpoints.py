@@ -11,6 +11,7 @@ from app.schemas.claim_extraction_schema import (
     ExtractedStatement,
 )
 from app.core.rate_limit import enforce_llm_rate_limit
+from app.core import log_context
 from app.services.claim_extraction_service import ClaimExtractionService
 
 router = APIRouter(prefix="/claims", tags=["claims"])
@@ -60,6 +61,8 @@ async def clarify_claim(
     the returned claim to POST /claims/, with the assumptions as its context. Like /extract, nothing is persisted.
     """
     enforce_llm_rate_limit(current_user.id)
+    # No claim exists yet; the user id ties this to the check that follows ("user ..." on its start line)
+    log_context.set_check(f"clarify user {log_context.short_id(current_user.id)}")
     result = await extraction_service.clarify(
         text=data.text,
         language=data.language,
@@ -67,6 +70,12 @@ async def clarify_claim(
         user_id=current_user.id,
     )
 
+    outcome = (
+        f"asking {result.question!r} {result.options}"
+        if result.status == "ask"
+        else f"{result.claim!r} assuming {result.assumptions}"
+    )
+    logger.info(f"Clarify turn {len(data.turns) + 1} {data.text[:200]!r}: {result.status} {outcome}")
     return ClaimClarificationResponse(
         status=result.status,
         claim=result.claim,

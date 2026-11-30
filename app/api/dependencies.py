@@ -251,7 +251,8 @@ async def get_orchestrator_service(
     message_repository: MessageRepository = Depends(get_message_repository),
     source_repository: SourceRepository = Depends(get_source_repository),
     search_repository: SearchRepository = Depends(get_search_repository),
-    web_search_service: WebSearchServiceInterface = Depends(get_web_search_service),
+    # Serper: Google's Custom Search JSON API (GoogleWebSearchService) shuts down on 2027-01-01
+    web_search_service: WebSearchServiceInterface = Depends(get_serper_web_search_service),
     llm_provider=Depends(get_llm_provider),
     semantic_cache: SemanticCacheService = Depends(get_semantic_cache_service),
 ) -> AnalysisOrchestrator:
